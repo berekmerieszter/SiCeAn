@@ -1,0 +1,512 @@
+#Single Cell Ca2+ Analysis 
+################################################################################
+library(tiff)
+library(grid)
+library(quantmod)
+library(imager)
+################################################################################
+# from Emmet Tam - https://github.com/etam4260/kneedle
+kneedle <- function(x, y, decreasing, concave, sensitivity = 1) {
+  
+  data <- matrix(c(x, y), ncol = 2)
+  data <- data[order(data[,1], decreasing = FALSE), ]
+  
+  if(missing(decreasing)) {
+    # Increasing discrete data
+    if( (data[(nrow(data)), 2] - data[1, 2]) >= 0 ) {
+      decreasing = FALSE
+      # Decreasing discrete data
+    } else {
+      decreasing = TRUE
+    }
+  }
+  
+  if(missing(concave)) {
+    secondderiv <- diff(diff(data[, 2]) / diff(data[, 1]))
+    if(mean(secondderiv) > 0) {
+      concave = TRUE
+    } else {
+      concave = FALSE
+    }
+  }
+  
+  maxy <- max(y)
+  miny <- min(y)
+  maxx <- max(x)
+  minx <- min(x)
+  data[ ,1] <- (data[, 1]- min(data[, 1]))/(max(data[ ,1])- min(data[, 1]))
+  data[ ,2] <- (data[, 2]- min(data[, 2]))/(max(data[ ,2])- min(data[, 2]))
+  
+  if(concave && !decreasing) {
+    differ <- abs(c(data[ ,2] - data[ ,1]))
+  } else if(concave && decreasing) {
+    differ <- abs(c(data[ ,2] - (1 - data[ ,1])))
+  } else if(!concave && !decreasing) {
+    differ <- abs(c(data[ ,2] - data[ ,1]))
+  } else if(!concave && decreasing) {
+    differ <- abs(c(data[ ,2] - (1 - data[ ,1])))
+  }
+  
+  peak.indices <- findPeaks(differ) - 1
+  
+  data <- cbind(data, differ)
+  
+  diffx = diff(data[, 1])
+  T.lm.x.s <- sensitivity * mean(diffx)
+  knee = NULL
+  
+  for(i in 1:length(peak.indices)) {
+    T <- data[peak.indices[i] ,3] - (T.lm.x.s)
+    
+    y.value <- data[peak.indices[i] ,3]
+    
+    for(j in (peak.indices[i]):if(i+1 < length(peak.indices)) peak.indices[i+1] else length(differ)) {
+      if(differ[j] < T) {
+        knee = peak.indices[i];
+        break;
+      }
+    }
+    if(!is.null(knee)) {
+      break;
+    }
+  }
+  
+  # Returns the x,y coordinate values
+  x <- ((maxx - minx) * (data[knee, 1])) + minx
+  y <- ((maxy - miny) * (data[knee, 2])) + miny
+  
+  return(c(as.numeric(x),as.numeric(y)))
+}
+
+##############################################################################
+
+cleaner <- function(matrix_of_pixels, contrast_number){
+  histogram <- hist(as.vector(matrix_of_pixels[matrix_of_pixels > 0]), breaks = max(matrix_of_pixels), plot = F)
+  
+  mode_position <- which.max(histogram$counts)
+  mode_break <- histogram$mids[mode_position]
+  
+  x = histogram$mids[histogram$mids > (mode_break + 5)]
+  y = histogram$counts[histogram$mids > (mode_break + 5)]
+  
+  contrast <- ifelse(matrix_of_pixels < kneedle(x, y)[1], 0, 1)
+  
+  if(contrast_number != 0) {
+    for(i in contrast_number) {
+      used_matrix <- contrast
+      contrast <- matrix(0, nrow = nrow(used_matrix), ncol = ncol(used_matrix))
+      for(row in 2:nrow(contrast) - 1) {
+        for(column in 2:ncol(contrast) - 1) {
+          if(used_matrix[row, column] == 1 & sum(c(used_matrix[row - 1, column - 1], used_matrix[row - 1, column], used_matrix[row - 1, column + 1],
+                                                   used_matrix[row, column - 1], used_matrix[row, column + 1],
+                                                   used_matrix[row + 1, column - 1], used_matrix[row + 1, column], used_matrix[row + 1, column + 1])) >= 3) {
+            contrast[row, column] <- 1
+          }
+        }
+      }
+    }
+    plot.new(); grid.raster(contrast); grid.text(paste("number of contrast: ", contrast_number, sep = ""), just = c(0.5, 10), gp = gpar(col = "blue"), draw = T)
+  } else {
+    plot.new(); grid.raster(contrast)
+  }
+  
+  
+    while (readline("Do you need to clean it? (y/n) ") == "y"){
+    contrast_number = contrast_number + 1
+    used_matrix <- contrast
+    contrast <- matrix(0, nrow = nrow(used_matrix), ncol = ncol(used_matrix))
+    for(row in 2:nrow(contrast) - 1) {
+      for(column in 2:ncol(contrast) - 1) {
+        if(used_matrix[row, column] == 1 & sum(c(used_matrix[row - 1, column - 1], used_matrix[row - 1, column], used_matrix[row - 1, column + 1],
+                                                 used_matrix[row, column - 1], used_matrix[row, column + 1],
+                                                 used_matrix[row + 1, column - 1], used_matrix[row + 1, column], used_matrix[row + 1, column + 1])) >= 3) {
+          contrast[row, column] <- 1
+        }
+      }
+    }
+    plot.new(); grid.raster(contrast); grid.text(paste("number of contrast: ", contrast_number, sep = ""), just = c(0.5, 10), gp = gpar(col = "blue"), draw = T)
+  } 
+  return(list(contrast, contrast_number))
+}
+
+################################################################################
+rotation <- function(matrix_of_pixels, degree){
+  # # # degree converted to radian
+  # rad <- degree * pi / 180
+  
+  # matrix converted to image
+  img <- as.cimg(matrix_of_pixels)
+  
+  # rotation (imager package)
+  rotated_img <- imrotate(img, angle = degree, interpolation = 1)
+  
+  # converting back to matrix
+  uj_matrix_of_pixels <- as.matrix(rotated_img)
+ 
+  return(uj_matrix_of_pixels)
+}
+################################################################################
+# ROI maker function to determine ROIs
+# known from the 1st picture: minimum ROI width, number of ROIs on the soma
+
+ROI_maker <- function(matrix_of_pixels, ROIs, contrast_number){
+  
+  contrast <- cleaner(matrix_of_pixels, contrast_number) 
+  contrast_number <- contrast[[2]]
+  contrast <- contrast[[1]]
+  
+  #-----------------------------------------------------------------------------  
+  # cut to decrease the memory need
+  
+  smallest_row <- 0
+  greatest_row <- 0
+  smallest_column <- 0
+  greatest_column <- 0
+  
+  for(i in 1:nrow(contrast)) {
+    for(j in 1:ncol(contrast)) {
+      if(contrast[i, j] == 1) {
+        if(smallest_row == 0) smallest_row <- i
+        
+        if(smallest_column == 0) smallest_column <- j
+        
+        if(smallest_column != 0 & smallest_column > j) smallest_column <- j
+        
+        greatest_row <- i
+        if(greatest_column < j) greatest_column <- j
+      }
+    }
+  }
+  contrast2 <- contrast[smallest_row:greatest_row, smallest_column:greatest_column]
+  
+  df_coordinates <- reshape2::melt(contrast2)
+  names(df_coordinates) <- c("x", "y", "point")
+  
+  ones <- df_coordinates[df_coordinates$point == 1, ]
+  #-----------------------------------------------------------------------------
+  # threshold for determine the ROI width
+  par(mar=rep(2, 4))
+  
+  sum_col = colSums(contrast2)
+  plot(sum_col, type ="l")
+  grid(nx = NULL, ny = NULL)
+  par(mar=rep(0, 4))
+  
+  treshold <- as.numeric(readline("Which number should be the threshold for determine the process ROI? "))
+  #-----------------------------------------------------------------------------
+  # process searching:
+  # the greater values indexed with 1, the smaller with 2
+  # x = vertical axis!
+  x1 = 0
+  x2 = 0
+  # y horizontal axis - all ROI have to be at least 10 pixel-width 
+  y1 = 0
+  y2 = 0
+  
+  if(is.null(ROIs)){                                                            # only at the first picture
+    for(i in rev(sort(unique(ones$y)))) {  
+      if (sum(ones[ones$y == i,]$point) > threshold) {
+        if(y1 == 0) y1 <- i
+        y2 <- ifelse(y1 - 10 >= i, i, y1 - 10)                                  # -10 is emphasise the minimum ROI width (10 pixel) 
+      } else if (y1 != 0 & sum(ones[ones$y == i,]$point) <= threshold){
+        break
+      }
+    }
+    # length determination
+    x2 <- quantile(ones[ones$y <= y1 & ones$y >= y2, ]$x, 0.25)
+    x1 <- quantile(ones[ones$y <= y1 & ones$y >= y2, ]$x, 0.75)
+    x1 <- ifelse(x1 >= x2 + 10, x1, x2 + 10)
+    
+  } else {                                                                      # if ROIs determined in the first picture later it is not needed
+    for(i in rev(sort(unique(ones$y)))) {  
+      if (sum(ones[ones$y == i,]$point) > threshold) {
+        if(y1 == 0) y1 <- i
+      }
+    }
+    
+    y2 <- y1 - ROIs[["y_dim"]]           
+    x2 <- quantile(ones[ones$y <= y1 & ones$y >= y2, ]$x, 0.25)                  # same as before
+    x1 <- x2 + ROIs[["x_dim"]]
+  }
+  # cutting from the original picture 
+  process_y <- c(smallest_column + y2, smallest_column + y1)
+  process_x <- c(smallest_row + x2, smallest_row + x1)
+  #-----------------------------------------------------------------------------
+  # soma
+  #-----------------------------------------------------------------------------
+    if(is.null(ROIs)){                                                       # if ROIs determined in the first picture later it is not needed
+    y_dim = y1-y2
+    x_dim = x1-x2
+    
+    found <- 0
+    counter <- 0
+    coordinate_y <- c()
+    
+    for(i in (y2 - y_dim):1) {                                              # there is a ROI size gap between the process and the 1st soma ROI
+      if (sum(ones[ones$y == i, ]$point) > threshold &                      # uses the dataframe
+          sum(ones[ones$y == i - (y1 - y2), ]$point) > threshold) {
+        found <- 1
+        counter <- 1
+        for(j in seq(from=i, to=1, by = (-(y1 - y2)-1) )) {
+          
+          coordinate_y <- c(coordinate_y, 
+                            assign(paste("roi_y", counter, sep = ""), j),
+                            assign(paste("roi_y", counter + 1, sep = ""), j - (y1-y2)))  # smallest col, uses the original dimensions
+          
+          counter <- counter + 2
+          if(nrow(ones[ones$y == (j - (y1-y2)),]) != 0 &                   # uses the dataframe
+             sum(ones[ones$y == (j - (y1-y2)),]$point) <= threshold) break
+        }
+      }
+      if(found != 0) break
+    }
+    coordinate_x <- c()    
+    k = 2
+    for(i in coordinate_y[seq(1, length(coordinate_y), by = 2)]){ 
+      coordinate_x <- c(coordinate_x, 
+                        round(median(ones[ones$y <= i & ones$y >= coordinate_y[k], ]$x)) + 
+                          round((x_dim)/2),
+                        round(median(ones[ones$y <= i & ones$y >= coordinate_y[k], ]$x)) - 
+                          round((x_dim)/2))
+      k <- k + 2
+    }
+    
+  } else {                                                             # if not the 1st picture uses the already exists ROIS
+    
+    x_dim <- ROIs[["x_dim"]]
+    y_dim <- ROIs[["y_dim"]]
+    
+    coordinate_y <- numeric(ROIs[["number_of_soma_ROI"]] * 2)     
+    
+    for(i in (y2 - y_dim):1) {                                                 
+      if (sum(ones[ones$y == i, ]$point) > threshold &                         
+          sum(ones[ones$y == i - y_dim, ]$point) > threshold) {
+        coordinate_y[1:2] <- c(i, i - y_dim)
+        break
+      }
+    }
+       for(i in seq(3,length(coordinate_y), by = 2)){
+      coordinate_y[c(i, i + 1)] <- c(coordinate_y[i - 1] + 1, coordinate_y[i - 1] + 1 - y_dim) 
+      
+    }
+    
+    
+    coordinate_x <- numeric(length(coordinate_y))
+    
+    for(i in seq(1,length(coordinate_y), by = 2)){ 
+      coordinate_x[i] <- round(median(ones[ones$y <= coordinate_y[i] & ones$y >= coordinate_y[i+1], ]$x)) + round((x_dim)/2)
+      coordinate_x[i + 1] <- round(median(ones[ones$y <= coordinate_y[i] & ones$y >= coordinate_y[i+1], ]$x)) - round((x_dim)/2)
+    }
+  }
+  
+  #-----------------------------------------------------------------------------
+  # background roi
+  #-----------------------------------------------------------------------------
+  for(row in 1:(nrow(matrix_of_pixels) - x_dim)) {
+    for(column in 1:(ncol(matrix_of_pixels) - y_dim)){
+      if(matrix_of_pixels[row, column] != 0 & matrix_of_pixels[row + x_dim, column] != 0 &
+         matrix_of_pixels[row, column + y_dim] != 0 & matrix_of_pixels[row + x_dim, column + y_dim] != 0) {
+        background_roi_x <- c(row, row + x_dim)
+        background_roi_y <- c(column, column + y_dim)
+        break
+      }
+    }
+  }
+  
+  return(list(process_coordinate_y = process_y, process_coordinate_x = process_x,
+              soma_coordinate_y = coordinate_y + smallest_column, soma_coordinate_x = coordinate_x + smallest_row, 
+              background_roi_y = background_roi_y, background_roi_x = background_roi_x, 
+              smallest = c(smallest_row, smallest_column), greatest = c(greatest_row, greatest_column), number_of_soma_ROI = (length(coordinate_y)/2), 
+              x_dim = x_dim, y_dim = y_dim, threshold = threshold))      #itt plusz elmentve a dimenziok 2023. okt. 26.
+}
+
+################################################################################
+# ROI calculator for calculate the mean pixel intensity in the ROIs
+
+ROI_calculator <- function(matrix_of_pixels, ROIs){ 
+  
+  roi__0 <- matrix_of_pixels[ROIs[["process_coordinate_x"]][1]:ROIs[["process_coordinate_x"]][2],
+                             ROIs[["process_coordinate_y"]][1]:ROIs[["process_coordinate_y"]][2]]
+  roi_0_mean <- mean(roi__0)
+  
+  process_roi_list <- list(roi__0, roi_0_mean)
+  
+  background_roi_matrix <- matrix_of_pixels[ROIs[["background_roi_x"]][1]:ROIs[["background_roi_x"]][2],
+                                            ROIs[["background_roi_y"]][1]:ROIs[["background_roi_y"]][2]]
+  background_roi_mean <- mean(background_roi_matrix)
+    
+  background_list <- list(background_roi_matrix, background_roi_mean)
+  
+  j = 1
+  roi_counter = 1
+  soma_roi_list <- list()
+  while (j < length(ROIs[["soma_coordinate_y"]])) {
+    roi_matrix <- matrix_of_pixels[ROIs[["soma_coordinate_x"]][j]:ROIs[["soma_coordinate_x"]][j + 1],
+                                   ROIs[["soma_coordinate_y"]][j]:ROIs[["soma_coordinate_y"]][j + 1]]
+    
+    soma_roi_list[[roi_counter]] = list(roi_matrix, mean(roi_matrix))
+    
+    j = j + 2
+    roi_counter = roi_counter + 1
+  }
+  return(list(process = process_roi_list, soma = soma_roi_list, background = background_list))
+}
+
+################################################################################
+# https://stackoverflow.com/questions/3242910/algorithm-to-locate-local-maxima--
+# https://stackoverflow.com/questions/6836409/finding-local-maxima-and-minima---
+# find local maxima
+
+inflect <- function(x, threshold){ 
+  up   <- sapply(1:threshold, function(n) c(x[-(seq(n))], rep(NA, n)))  
+  down <-  sapply(-1:-threshold, function(n) c(rep(NA,abs(n)), x[-seq(length(x), length(x) - abs(n) + 1)]))
+  a    <- cbind(x,up,down)
+  list(minima = which(apply(a, 1, min) == a[,1]), maxima = which(apply(a, 1, max) == a[,1]))
+}
+
+################################################################################
+# see it / if not it is faster...
+show_figure <-  function(pic, ROIs, picture_n){   
+  
+  roik <- matrix(0, ncol = ncol(pic), nrow = nrow(pic))
+  roik[max(ROIs[["process_coordinate_x"]]):min(ROIs[["process_coordinate_x"]]), ROIs[["process_coordinate_y"]][1]] <- 1
+  roik[max(ROIs[["process_coordinate_x"]]):min(ROIs[["process_coordinate_x"]]), ROIs[["process_coordinate_y"]][2]] <- 1
+  roik[min(ROIs[["process_coordinate_x"]]), ROIs[["process_coordinate_y"]][1]:ROIs[["process_coordinate_y"]][2]] <- 1
+  roik[max(ROIs[["process_coordinate_x"]]), ROIs[["process_coordinate_y"]][1]:ROIs[["process_coordinate_y"]][2]] <- 1
+  
+  for(roi_coordinates in seq(from = 1, to = length(ROIs[["soma_coordinate_y"]]), by = 2)){
+    roik[ROIs[["soma_coordinate_x"]][[roi_coordinates]]:
+           ROIs[["soma_coordinate_x"]][[roi_coordinates + 1]], ROIs[["soma_coordinate_y"]][roi_coordinates]] <- 1
+    roik[ROIs[["soma_coordinate_x"]][[roi_coordinates]]:
+           ROIs[["soma_coordinate_x"]][[roi_coordinates + 1]], ROIs[["soma_coordinate_y"]][roi_coordinates + 1] ] <- 1
+    roik[ROIs[["soma_coordinate_x"]][[roi_coordinates]], 
+         ROIs[["soma_coordinate_y"]][roi_coordinates]:ROIs[["soma_coordinate_y"]][roi_coordinates + 1] ] <- 1
+    roik[ROIs[["soma_coordinate_x"]][[roi_coordinates + 1]], ROIs[["soma_coordinate_y"]][roi_coordinates]:
+           ROIs[["soma_coordinate_y"]][roi_coordinates + 1] ] <- 1
+  }
+  
+  roik[ROIs[["background_roi_x"]][[1]]:ROIs[["background_roi_x"]][[2]], ROIs[["background_roi_y"]][1] ] <- 1
+  roik[ROIs[["background_roi_x"]][[1]]:ROIs[["background_roi_x"]][[2]], ROIs[["background_roi_y"]][2] ] <- 1
+  roik[ROIs[["background_roi_x"]][[1]], ROIs[["background_roi_y"]][1]:ROIs[["background_roi_y"]][2] ] <- 1
+  roik[ROIs[["background_roi_x"]][[2]], ROIs[["background_roi_y"]][1]:ROIs[["background_roi_y"]][2] ] <- 1  
+  
+  
+  intenzities <- c()
+  layer <- fig[picture_n]
+  for(j in layer) {
+    intenzities <- c(intenzities, j)
+  }
+  
+  plot.new()
+  grid.raster(pic/max(intenzities))
+  
+  # add ROIs
+  roik <- array(data = c(roik, matrix(0, ncol = ncol(roik), nrow = nrow(roik)), matrix(0, ncol = ncol(roik), nrow = nrow(roik))),
+                dim = c(nrow(roik), ncol(roik), 4))
+  grid.raster(roik)
+}
+
+######################################################################################xx
+analyzer <- function(fig, movement_sensitivity = 0.0001, show = F){
+  first = TRUE
+  contrasting = TRUE
+  picture_n = 1
+  data_collection <- data.frame()
+  contrast_number = 0
+  
+  for(i in 1:length(fig)){
+    exp_time <- as.numeric(unlist(strsplit(attr(fig[[picture_n]], "description", exact = T), " "))[1])
+    print(exp_time)
+    i <- fig[[i]]     
+    
+    par(mar = rep(0, 4))
+    #-----------------------------------------------------------------------------
+    if (first){
+      # for the regression line 
+      contrasted_0 <- cleaner(i, contrast_number)
+      contrast_number <- contrasted_0[[2]]
+      contrasted <- contrasted_0[[1]]
+      
+      # convert to degree
+      line <- reshape2::melt(contrasted)
+      line <- line[line$value == 1, ]
+      slope <- lm(Var2 ~ Var1, line)[["coefficients"]][2]   
+      angle <- atan(slope) * (180/pi)
+      print(paste("test rotation with ", angle, " angle"))
+      
+      col_sum <- colSums(rotation(contrasted, angle))
+      
+      local_maxima_values <- col_sum[inflect(col_sum, (max(col_sum))/2)$maxima]
+      if(length(local_maxima_values) >= 2 && local_maxima_values[1] < local_maxima_values[2]) angle <- atan(slope) * (180/pi) + 180
+      
+      first <- FALSE
+    }
+    
+    # for all pictures---------------------------------------------------------------- 
+    i <- rotation(i, angle)
+    #-----------------------------------------------------------------------------
+    # noise reduction - to apply the roi-s, better contrast is needed --- not every picture
+    if(contrasting) {
+      ROIs <- ROI_maker(i, NULL, contrast_number)
+      contrasting = FALSE
+    }
+    
+    calculated_ROIs <- ROI_calculator(i, ROIs)
+    recalculated <- "no"
+    
+    # to see it ---------------------------------------------------------------
+    if(show) { 
+      path <- paste("patway_to_save",                                            # where to save the pictures 
+                    picture_n, ".png", sep = "")
+      png(filename=path, width = ncol(i), height = nrow(i), res = 300)
+      show_figure(i, ROIs, picture_n)  ## itt megadom neki pluszba a picture_n-t
+      dev.off()
+    }
+    # motion detection ------------------------------------------------------------------
+    if(picture_n %% 5 == 0) {
+      moved_roi_number = 0
+      print("checks if it's good")
+      
+      # hist(calculated_ROIs[["background"]][[1]], col = "blue", xlim = c(100, 500))
+      for(roi in  calculated_ROIs[["soma"]]) {     # values of soma
+      
+        if(wilcox.test(as.vector(roi[[1]])[sample(1:length(roi[[1]]), 10)], 
+                       as.vector(calculated_ROIs[["background"]][[1]])[sample(1:length(calculated_ROIs[["background"]][[1]]), 10)])$p.value > movement_sensitivity) 
+          moved_roi_number = moved_roi_number + 1
+      }
+      print(paste("Number of moved roi-s of the soma: ", moved_roi_number))
+       if(moved_roi_number/(length(calculated_ROIs[["soma"]])) > 0.25 |
+         wilcox.test(as.vector(calculated_ROIs[["process"]][[1]])[sample(1:length(calculated_ROIs[["process"]][[1]]), 10)], 
+                     as.vector(calculated_ROIs[["background"]][[1]])[sample(1:length(calculated_ROIs[["background"]][[1]]), 10)])$p.value > movement_sensitivity) {
+        ROIs <- ROI_maker(i, ROIs, contrast_number)
+        calculated_ROIs <- ROI_calculator(i, ROIs)
+        recalculated <- "yes"
+      }
+    }
+    
+    # save ------------------------------------------------------------------------
+    soma <- numeric(length(calculated_ROIs[["soma"]]))
+    for(k in 1:length(soma)) {
+      soma[k] <- unlist(calculated_ROIs[["soma"]][[k]][2] )
+    }
+    data_collection <- rbind(data_collection, c(picture_n, exp_time, unlist(calculated_ROIs[["process"]][2]), 
+                                                soma, unlist(calculated_ROIs[["background"]][2]), recalculated, ROIs[["threshold"]]))
+    
+    picture_n <- picture_n + 1
+    if(picture_n > length(fig)){
+      names(data_collection) <- c("picture", "time", "process", paste("soma_", 1:length(soma), sep = ""), "background", "recalculation", "threshold") 
+    }
+  }
+  return(data_collection)
+}
+
+fig <- readTIFF("file.tif",
+                native = F, # array form
+                all = T, # multilayer read in list
+                convert = FALSE, #8 bit RGB
+                info = T, # other metadata
+                indexed = FALSE, 
+                as.is = T,  # integers 
+                payload = TRUE)
+
+data_collection <- analyzer(fig, movement_sensitivity = move, show = T)
